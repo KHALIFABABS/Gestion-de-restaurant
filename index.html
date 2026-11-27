@@ -351,6 +351,17 @@ input:focus,select:focus,textarea:focus{border-color:var(--primary)}
 
   <!-- VENTE -->
   <section id="page-sale" class="page active">
+    <div class="stats-grid" id="homeStats" style="margin-bottom:10px">
+      <div class="stat-card">
+        <div class="lbl">💵 Chiffre d'affaires (jour)</div>
+        <div class="val" id="homeCA">0 FCFA</div>
+      </div>
+      <div class="stat-card">
+        <div class="lbl">🏦 Caisse (jour)</div>
+        <div class="val" id="homeCaisse">0 FCFA</div>
+      </div>
+    </div>
+
     <div class="row mb10">
       <input id="searchProduct" placeholder="🔍 Rechercher un plat..." oninput="renderProducts()" class="grow">
     </div>
@@ -614,8 +625,8 @@ function getDeviceId() {
 ═══════════════════════════════════════════════════════════ */
 function getService() {
   const h = new Date().getHours();
-  if (h >= 11 && h < 15) return 'dejeuner';
-  if (h >= 18 && h < 23) return 'diner';
+  if (h >= 11 && h < 17) return 'dejeuner';
+  if (h >= 18 || h < 3) return 'diner';
   return 'hors_service';
 }
 function serviceLabel(s) {
@@ -696,8 +707,21 @@ function validateLicenceKey(key) {
 function activateLicence(key) {
   const v = validateLicenceKey(key);
   if (!v.valid) return { ok:false, error:v.error };
+
   const now = new Date();
-  const exp = addMonths(now, v.months);
+  let baseDate = now;
+
+  // 🔁 Si une licence est encore active, on cumule les jours restants
+  if (state.licence && state.licence.expiresAt) {
+    const currentExp = new Date(state.licence.expiresAt);
+    const daysLeft = getDaysRemaining(currentExp);
+    if (daysLeft > 0) {
+      baseDate = currentExp; // on repart de la date d'expiration actuelle
+      auditLog('licence', `Renouvellement anticipé : +${daysLeft} jour(s) conservé(s)`);
+    }
+  }
+
+  const exp = addMonths(baseDate, v.months);
   state.licence = {
     key: key.trim().toUpperCase(),
     activatedAt: now.toISOString(),
@@ -706,6 +730,7 @@ function activateLicence(key) {
   };
   lsSet('licence', state.licence);
   auditLog('licence', `Licence activée (${v.months} mois)`);
+  updateTrialBar();
   return { ok:true, expiresAt: exp };
 }
 
@@ -900,7 +925,7 @@ function initDefaultProducts() {
 }
 function saveProducts() { lsSet('products', state.products); }
 function saveConfig() { lsSet('config', state.config); }
-function saveTxs() { lsSet('txs', state.txs); }
+function saveTxs() { lsSet('txs', state.txs); renderHomeStats(); }
 function saveCredits() { lsSet('credits', state.credits); }
 function saveClosings() { lsSet('closings', state.closings); }
 
@@ -913,6 +938,53 @@ function loadAll() {
   state.config = lsGet('config', {});
   state.licence = lsGet('licence', null);
   state.deviceId = getDeviceId();
+}
+
+/* ═══════════════════════════════════════════════════════════
+   🧮 LOGIQUE CENTRALISÉE CA / CAISSE
+   CA     = ventes comptant + crédits accordés − retours
+   Caisse = ventes comptant + encaissements crédits + apports
+            − dépenses − retraits − retours
+═══════════════════════════════════════════════════════════ */
+function computeStats(txs) {
+  const sales    = txs.filter(t => t.type === 'sale');
+  const credits  = txs.filter(t => t.type === 'credit');
+  const repays   = txs.filter(t => t.type === 'repay');
+  const returns  = txs.filter(t => t.type === 'return');
+  const expenses = txs.filter(t => t.type === 'expense');
+  const apports  = txs.filter(t => t.type === 'apport' || t.type === 'cash_in');
+  const retraits = txs.filter(t => t.type === 'retrait' || t.type === 'cash_out');
+
+  const caComptant = sales.reduce((s,t) => s + t.total, 0);
+  const caCredit   = credits.reduce((s,t) => s + t.total, 0);
+  const caRetours  = returns.reduce((s,t) => s + t.total, 0);
+  const ca         = caComptant + caCredit - caRetours;
+
+  const repaysTotal   = repays.reduce((s,t) => s + t.total, 0);
+  const apportsTotal  = apports.reduce((s,t) => s + t.total, 0);
+  const expensesTotal = expenses.reduce((s,t) => s + t.total, 0);
+  const retraitsTotal = retraits.reduce((s,t) => s + t.total, 0);
+
+  const cashIn  = caComptant + repaysTotal + apportsTotal;
+  const cashOut = expensesTotal + retraitsTotal + caRetours;
+  const caisse  = cashIn - cashOut;
+
+  const caDej = sales.filter(t => t.service === 'dejeuner').reduce((s,t) => s + t.total, 0);
+  const caDin = sales.filter(t => t.service === 'diner').reduce((s,t) => s + t.total, 0);
+
+  let profit = 0;
+  sales.forEach(t => (t.items||[]).forEach(it => {
+    if (it.cout !== undefined) profit += (it.prix - it.cout) * it.qty;
+  }));
+
+  return {
+    sales, credits, repays, returns, expenses, apports, retraits,
+    ca, caComptant, caCredit, caRetours,
+    caDej, caDin, profit,
+    cashIn, cashOut, caisse,
+    repaysTotal, apportsTotal, expensesTotal, retraitsTotal,
+    nbTx: txs.length
+  };
 }
 
 /* ═══════════════════════════════════════════════════════════
@@ -1137,6 +1209,7 @@ function goPage(page) {
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
   $('page-'+page).classList.add('active');
   document.querySelectorAll('.bottom-nav button').forEach(b => b.classList.toggle('active', b.dataset.page === page));
+  if (page === 'sale') renderHomeStats();
   if (page === 'clients') renderCredits();
   if (page === 'stock') renderStock();
   if (page === 'reports') renderReports();
@@ -1150,8 +1223,21 @@ function goPage(page) {
 }
 
 /* ═══════════════════════════════════════════════════════════
-   VENTE
+   VENTE — STATS ACCUEIL (CA + CAISSE)
 ═══════════════════════════════════════════════════════════ */
+function renderHomeStats() {
+  const today = todayISO();
+  const txs = state.txs.filter(t => t.date.slice(0,10) === today);
+  const s = computeStats(txs);
+  const caEl = $('homeCA');
+  const caisseEl = $('homeCaisse');
+  if (caEl) caEl.textContent = fmt(s.ca);
+  if (caisseEl) {
+    caisseEl.textContent = fmt(s.caisse);
+    caisseEl.style.color = s.caisse < 0 ? 'var(--danger)' : 'var(--primary)';
+  }
+}
+
 function getCategories() {
   const cats = new Set(['Tous']);
   state.products.forEach(p => cats.add(p.cat));
@@ -1327,7 +1413,7 @@ function confirmPay() {
   saveTxs();
   auditLog('sale', `Vente ${fmt(total)} (${service})`);
   state.cart = [];
-  renderCart(); renderProducts();
+  renderCart(); renderProducts(); renderHomeStats();
   closeCartSheet();
   closeModal();
   toast(`✅ Paiement reçu — Monnaie : ${fmt(change)}`,'success');
@@ -1382,7 +1468,7 @@ function confirmCredit() {
   saveProducts();
   auditLog('credit', `Crédit ${fmt(total)} — ${name}`);
   state.cart = [];
-  renderCart(); renderProducts();
+  renderCart(); renderProducts(); renderHomeStats();
   closeCartSheet();
   closeModal();
   toast(`Crédit enregistré — ${name}`,'success');
@@ -1448,15 +1534,36 @@ function confirmRepay(id) {
   auditLog('repay', `Encaissement ${fmt(v)} — ${c.client}`);
   closeModal();
   renderCredits();
+  renderHomeStats();
   toast(`✅ ${fmt(v)} encaissé`,'success');
 }
 function deleteCredit(id) {
   if (state.currentUser !== 'patron') return toast('Réservé au patron','error');
-  confirmModal('Supprimer ce crédit ?','Le crédit sera supprimé définitivement.', () => {
-    state.credits = state.credits.filter(c => c.id !== id);
-    saveCredits(); renderCredits();
-    toast('Crédit supprimé');
-  });
+  const c = state.credits.find(x => x.id === id);
+  if (!c) return;
+  confirmModal('Supprimer ce crédit ?',
+    `Le crédit de <b>${c.client}</b> (${fmt(c.total)}) sera supprimé définitivement, ainsi que son impact sur le CA et les encaissements associés.`,
+    () => {
+      // 1) Supprimer le crédit
+      state.credits = state.credits.filter(x => x.id !== id);
+      saveCredits();
+
+      // 2) Supprimer le tx de type 'credit' lié
+      state.txs = state.txs.filter(t => !(t.type === 'credit' && t.creditId === id));
+
+      // 3) Supprimer les tx 'repay' liés (encaissements déjà effectués sur ce crédit)
+      state.txs = state.txs.filter(t => !(t.type === 'repay' && t.creditId === id));
+
+      saveTxs();
+
+      auditLog('credit', `Suppression crédit ${fmt(c.total)} — ${c.client}`);
+      renderCredits();
+      renderHomeStats();
+      renderReports();
+      renderClosing();
+      renderHistory();
+      toast('Crédit supprimé','success');
+    });
 }
 
 /* ═══════════════════════════════════════════════════════════
@@ -1601,7 +1708,7 @@ function confirmExpense() {
   saveTxs();
   auditLog('expense', `Dépense ${fmt(total)} — ${note}`);
   closeModal();
-  renderHistory(); renderClosing(); renderReports();
+  renderHistory(); renderClosing(); renderReports(); renderHomeStats();
   toast(`💸 Dépense ${fmt(total)}`,'success');
 }
 function openApport() {
@@ -1624,7 +1731,7 @@ function confirmApport() {
   saveTxs();
   auditLog('apport', `Apport ${fmt(total)}`);
   closeModal();
-  renderHistory(); renderClosing(); renderReports();
+  renderHistory(); renderClosing(); renderReports(); renderHomeStats();
   toast(`📥 Apport ${fmt(total)}`,'success');
 }
 function openRetrait() {
@@ -1648,7 +1755,7 @@ function confirmRetrait() {
   saveTxs();
   auditLog('retrait', `Retrait ${fmt(total)} — ${note}`);
   closeModal();
-  renderHistory(); renderClosing(); renderReports();
+  renderHistory(); renderClosing(); renderReports(); renderHomeStats();
   toast(`📤 Retrait ${fmt(total)}`,'success');
 }
 function openReturn() {
@@ -1679,7 +1786,7 @@ function confirmReturn() {
   saveTxs();
   auditLog('return', `Retour ${qty} × ${p.nom} — ${fmt(total)}`);
   closeModal();
-  renderProducts(); renderStock(); renderHistory(); renderClosing(); renderReports();
+  renderProducts(); renderStock(); renderHistory(); renderClosing(); renderReports(); renderHomeStats();
   toast(`↩️ Retour ${fmt(total)}`,'success');
 }
 
@@ -1774,28 +1881,10 @@ function renderReports() {
     const d = new Date(t.date);
     return d >= start && d <= end;
   });
-  const sales = txs.filter(t => t.type === 'sale');
-  const credits = txs.filter(t => t.type === 'credit');
-  const repays = txs.filter(t => t.type === 'repay');
-  const expenses = txs.filter(t => t.type === 'expense');
-  const apports = txs.filter(t => t.type === 'apport' || t.type === 'cash_in');
-  const retraits = txs.filter(t => t.type === 'retrait' || t.type === 'cash_out');
-  const returns = txs.filter(t => t.type === 'return');
-  const ca = sales.reduce((s,t) => s+t.total, 0);
-  const caDej = sales.filter(t => t.service === 'dejeuner').reduce((s,t) => s+t.total, 0);
-  const caDin = sales.filter(t => t.service === 'diner').reduce((s,t) => s+t.total, 0);
-  let profit = 0;
-  sales.forEach(t => {
-    (t.items||[]).forEach(it => {
-      if (it.cout !== undefined) profit += (it.prix - it.cout) * it.qty;
-    });
-  });
-  const cashIn = sales.reduce((s,t) => s + (t.cashIn||t.total), 0) + repays.reduce((s,t) => s+t.total, 0) + apports.reduce((s,t) => s+t.total, 0);
-  const cashOut = expenses.reduce((s,t) => s+t.total, 0) + retraits.reduce((s,t) => s+t.total, 0) + returns.reduce((s,t) => s+t.total, 0);
-  const encaisse = cashIn - cashOut;
-  const creditsTotal = credits.reduce((s,t) => s+t.total, 0);
+  const s = computeStats(txs);
+
   const prodCount = {};
-  sales.forEach(t => (t.items||[]).forEach(it => {
+  s.sales.forEach(t => (t.items||[]).forEach(it => {
     if (!prodCount[it.nom]) prodCount[it.nom] = { qty:0, emoji:it.emoji, ca:0 };
     prodCount[it.nom].qty += it.qty;
     prodCount[it.nom].ca += it.prix * it.qty;
@@ -1806,31 +1895,36 @@ function renderReports() {
     state.period === 'month' ? 'Ce mois' :
     state.period === 'year' ? 'Cette année' :
     `${start.toLocaleDateString('fr-FR')} → ${end.toLocaleDateString('fr-FR')}`;
+
   $('reportContent').innerHTML = `
     <div class="card">
       <div class="subtitle">📊 ${periodLabel}</div>
       <div class="stats-grid">
-        <div class="stat-card"><div class="lbl">Chiffre d'affaires</div><div class="val">${fmt(ca)}</div></div>
-        <div class="stat-card"><div class="lbl">Bénéfice estimé</div><div class="val" style="color:var(--success)">${fmt(profit)}</div></div>
-        <div class="stat-card"><div class="lbl">Encaissé net</div><div class="val">${fmt(encaisse)}</div></div>
-        <div class="stat-card"><div class="lbl">Sorties</div><div class="val" style="color:var(--danger)">${fmt(cashOut)}</div></div>
-        <div class="stat-card"><div class="lbl">Crédits accordés</div><div class="val" style="color:var(--warning)">${fmt(creditsTotal)}</div></div>
-        <div class="stat-card"><div class="lbl">Nb transactions</div><div class="val small">${txs.length}</div></div>
+        <div class="stat-card"><div class="lbl">💰 Chiffre d'affaires</div><div class="val">${fmt(s.ca)}</div></div>
+        <div class="stat-card"><div class="lbl">🏦 Caisse</div><div class="val" style="color:${s.caisse<0?'var(--danger)':'var(--primary)'}">${fmt(s.caisse)}</div></div>
+        <div class="stat-card"><div class="lbl">📈 Bénéfice estimé</div><div class="val" style="color:var(--success)">${fmt(s.profit)}</div></div>
+        <div class="stat-card"><div class="lbl">📝 Crédits accordés</div><div class="val" style="color:var(--warning)">${fmt(s.caCredit)}</div></div>
+        <div class="stat-card"><div class="lbl">💸 Sorties</div><div class="val" style="color:var(--danger)">${fmt(s.cashOut)}</div></div>
+        <div class="stat-card"><div class="lbl">🧾 Nb transactions</div><div class="val small">${s.nbTx}</div></div>
       </div>
-      ${top ? `<div class="alert success"><span>🏆</span><div>Top produit : <b>${top[1].emoji} ${top[0]}</b> (${top[1].qty} vendus, ${fmt(top[1].ca)})</div></div>` : ''}
+      <div class="muted" style="font-size:12px;margin-top:8px">
+        CA = ventes comptant + crédits accordés − retours<br>
+        Caisse = ventes comptant + encaissements crédits + apports − dépenses − retraits − retours
+      </div>
+      ${top ? `<div class="alert success mt10"><span>🏆</span><div>Top produit : <b>${top[1].emoji} ${top[0]}</b> (${top[1].qty} vendus, ${fmt(top[1].ca)})</div></div>` : ''}
     </div>
     <div class="card">
       <div class="subtitle">🍽️ Répartition par service</div>
       <div class="service-split">
         <div class="service-box">
           <div class="lbl">🍽️ Déjeuner</div>
-          <div class="val">${fmt(caDej)}</div>
-          <div class="muted" style="font-size:11px">${sales.filter(t=>t.service==='dejeuner').length} vente(s)</div>
+          <div class="val">${fmt(s.caDej)}</div>
+          <div class="muted" style="font-size:11px">${s.sales.filter(t=>t.service==='dejeuner').length} vente(s)</div>
         </div>
         <div class="service-box diner">
           <div class="lbl">🌙 Dîner</div>
-          <div class="val">${fmt(caDin)}</div>
-          <div class="muted" style="font-size:11px">${sales.filter(t=>t.service==='diner').length} vente(s)</div>
+          <div class="val">${fmt(s.caDin)}</div>
+          <div class="muted" style="font-size:11px">${s.sales.filter(t=>t.service==='diner').length} vente(s)</div>
         </div>
       </div>
     </div>
@@ -1843,33 +1937,24 @@ function renderReports() {
 function renderClosing() {
   const today = todayISO();
   const txs = state.txs.filter(t => t.date.slice(0,10) === today);
-  const sales = txs.filter(t => t.type === 'sale');
-  const repays = txs.filter(t => t.type === 'repay');
-  const expenses = txs.filter(t => t.type === 'expense');
-  const apports = txs.filter(t => t.type === 'apport' || t.type === 'cash_in');
-  const retraits = txs.filter(t => t.type === 'retrait' || t.type === 'cash_out');
-  const returns = txs.filter(t => t.type === 'return');
-  const salesTotal = sales.reduce((s,t) => s+t.total, 0);
-  const salesDej = sales.filter(t => t.service === 'dejeuner').reduce((s,t) => s+t.total, 0);
-  const salesDin = sales.filter(t => t.service === 'diner').reduce((s,t) => s+t.total, 0);
-  const repaysTotal = repays.reduce((s,t) => s+t.total, 0);
-  const expensesTotal = expenses.reduce((s,t) => s+t.total, 0);
-  const apportsTotal = apports.reduce((s,t) => s+t.total, 0);
-  const retraitsTotal = retraits.reduce((s,t) => s+t.total, 0);
-  const returnsTotal = returns.reduce((s,t) => s+t.total, 0);
-  const cashIn = salesTotal + repaysTotal + apportsTotal;
-  const cashOut = expensesTotal + retraitsTotal + returnsTotal;
-  const expected = cashIn - cashOut;
+  const s = computeStats(txs);
+
   $('closingSummary').innerHTML = `
-    <div class="flex-between mt10"><span>🛒 Ventes</span><b>${fmt(salesTotal)}</b></div>
-    <div class="muted" style="font-size:12px;margin-left:12px">🍽️ Déjeuner : ${fmt(salesDej)} · 🌙 Dîner : ${fmt(salesDin)}</div>
-    <div class="flex-between mt10"><span>💰 Encaissements crédits</span><b>${fmt(repaysTotal)}</b></div>
-    <div class="flex-between mt10"><span>📥 Apports</span><b>${fmt(apportsTotal)}</b></div>
+    <div class="stats-grid">
+      <div class="stat-card"><div class="lbl">💰 CA du jour</div><div class="val">${fmt(s.ca)}</div></div>
+      <div class="stat-card"><div class="lbl">🏦 Caisse théorique</div><div class="val" style="color:${s.caisse<0?'var(--danger)':'var(--primary)'}">${fmt(s.caisse)}</div></div>
+    </div>
     <div class="divider"></div>
-    <div class="flex-between"><span>💸 Dépenses</span><b style="color:var(--danger)">-${fmt(expensesTotal)}</b></div>
-    <div class="flex-between mt10"><span>📤 Retraits</span><b style="color:var(--danger)">-${fmt(retraitsTotal)}</b></div>
-    <div class="flex-between mt10"><span>↩️ Retours</span><b style="color:var(--danger)">-${fmt(returnsTotal)}</b></div>
-    <div class="total-row grand"><span>Caisse théorique</span><span id="expectedCash">${fmt(expected)}</span></div>
+    <div class="flex-between mt10"><span>🛒 Ventes comptant</span><b>${fmt(s.caComptant)}</b></div>
+    <div class="muted" style="font-size:12px;margin-left:12px">🍽️ Déjeuner : ${fmt(s.caDej)} · 🌙 Dîner : ${fmt(s.caDin)}</div>
+    <div class="flex-between mt10"><span>📝 Crédits accordés (CA)</span><b>${fmt(s.caCredit)}</b></div>
+    <div class="flex-between mt10"><span>💰 Encaissements crédits</span><b>${fmt(s.repaysTotal)}</b></div>
+    <div class="flex-between mt10"><span>📥 Apports</span><b>${fmt(s.apportsTotal)}</b></div>
+    <div class="divider"></div>
+    <div class="flex-between"><span>💸 Dépenses</span><b style="color:var(--danger)">-${fmt(s.expensesTotal)}</b></div>
+    <div class="flex-between mt10"><span>📤 Retraits</span><b style="color:var(--danger)">-${fmt(s.retraitsTotal)}</b></div>
+    <div class="flex-between mt10"><span>↩️ Retours</span><b style="color:var(--danger)">-${fmt(s.caRetours)}</b></div>
+    <div class="total-row grand"><span>Caisse théorique</span><span id="expectedCash">${fmt(s.caisse)}</span></div>
   `;
   $('realCash').value = '';
   $('ecartVal').textContent = '0 FCFA';
@@ -1882,7 +1967,7 @@ function renderClosing() {
         <div class="ic">🔒</div>
         <div class="info">
           <div class="n">${new Date(c.date).toLocaleDateString('fr-FR')} — ${c.user||''}</div>
-          <div class="s">Théorique: ${fmt(c.expected)} · Réel: ${fmt(c.real)} · Écart: ${c.ecart >= 0 ? '+' : ''}${fmt(c.ecart)}</div>
+          <div class="s">CA: ${fmt(c.ca||0)} · Théorique: ${fmt(c.expected)} · Réel: ${fmt(c.real)} · Écart: ${c.ecart >= 0 ? '+' : ''}${fmt(c.ecart)}</div>
         </div>
       </div>`
     ).join('');
@@ -1891,11 +1976,9 @@ function renderClosing() {
 function calcEcart() {
   const today = todayISO();
   const txs = state.txs.filter(t => t.date.slice(0,10) === today);
-  const cashIn = txs.filter(t => ['sale','repay','apport','cash_in'].includes(t.type)).reduce((s,t) => s+(t.cashIn||t.total),0);
-  const cashOut = txs.filter(t => ['expense','retrait','cash_out','return'].includes(t.type)).reduce((s,t) => s+t.total,0);
-  const expected = cashIn - cashOut;
+  const s = computeStats(txs);
   const real = parseFloat($('realCash').value) || 0;
-  const ecart = real - expected;
+  const ecart = real - s.caisse;
   const el = $('ecartVal');
   el.textContent = (ecart >= 0 ? '+' : '') + fmt(ecart);
   el.style.color = ecart === 0 ? 'var(--text)' : (ecart > 0 ? 'var(--success)' : 'var(--danger)');
@@ -1903,24 +1986,22 @@ function calcEcart() {
 function doClosing() {
   const today = todayISO();
   const txs = state.txs.filter(t => t.date.slice(0,10) === today);
-  const sales = txs.filter(t => t.type === 'sale');
-  const salesDej = sales.filter(t => t.service === 'dejeuner').reduce((s,t) => s+t.total, 0);
-  const salesDin = sales.filter(t => t.service === 'diner').reduce((s,t) => s+t.total, 0);
-  const cashIn = txs.filter(t => ['sale','repay','apport','cash_in'].includes(t.type)).reduce((s,t) => s+(t.cashIn||t.total),0);
-  const cashOut = txs.filter(t => ['expense','retrait','cash_out','return'].includes(t.type)).reduce((s,t) => s+t.total,0);
-  const expected = cashIn - cashOut;
+  const s = computeStats(txs);
   const real = parseFloat($('realCash').value) || 0;
-  const ecart = real - expected;
-  confirmModal('Valider la clôture ?', `Caisse théorique: <b>${fmt(expected)}</b><br>Montant compté: <b>${fmt(real)}</b><br>Écart: <b>${ecart>=0?'+':''}${fmt(ecart)}</b>`, () => {
+  const ecart = real - s.caisse;
+  confirmModal('Valider la clôture ?', `CA du jour: <b>${fmt(s.ca)}</b><br>Caisse théorique: <b>${fmt(s.caisse)}</b><br>Montant compté: <b>${fmt(real)}</b><br>Écart: <b>${ecart>=0?'+':''}${fmt(ecart)}</b>`, () => {
     state.closings.unshift({
       date: new Date().toISOString(),
-      expected, real, ecart,
-      salesTotal: sales.reduce((s,t)=>s+t.total,0),
-      salesDej, salesDin, cashIn, cashOut,
+      ca: s.ca,
+      expected: s.caisse,
+      real, ecart,
+      salesTotal: s.caComptant,
+      salesDej: s.caDej, salesDin: s.caDin,
+      cashIn: s.cashIn, cashOut: s.cashOut,
       user: state.currentUser
     });
     saveClosings();
-    auditLog('closing', `Clôture — écart ${ecart >= 0?'+':''}${fmt(ecart)}`);
+    auditLog('closing', `Clôture — CA ${fmt(s.ca)} / Caisse ${fmt(s.caisse)} / écart ${ecart >= 0?'+':''}${fmt(ecart)}`);
     renderClosing();
     toast('✅ Clôture enregistrée','success');
   }, 'Valider');
@@ -2149,6 +2230,7 @@ function renderAll() {
   updateHeader(); updateTrialBar(); updateServiceBadge();
   renderProducts(); renderCart(); renderCredits(); renderStock();
   renderReports(); renderClosing(); renderHistory(); renderSettings();
+  renderHomeStats();
 }
 
 /* ═══════════════════════════════════════════════════════════
